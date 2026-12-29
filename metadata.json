@@ -1,0 +1,6 @@
+{
+  "name": "PyFlow",
+  "description": "Visual drag-and-drop Python automation builder with automatic library-to-block generation, live code preview, WebAssembly debugging, .pyflow project files, and Markdown/HTML documentation exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

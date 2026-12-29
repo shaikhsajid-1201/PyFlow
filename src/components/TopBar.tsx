@@ -6,6 +6,7 @@ import {
   Download,
   FileCode2,
   FilePlus2,
+  FileUp,
   FolderOpen,
   Layers,
   LayoutTemplate,
@@ -35,6 +36,7 @@ interface TopBarProps {
   onOpenExport: () => void;
   onSavePyFlow: () => void;
   onImportPyFlow: () => void;
+  onImportPythonScript: () => void;
   codeOpen: boolean;
   debugOpen: boolean;
   onToggleCode: () => void;
@@ -56,6 +58,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExport,
   onSavePyFlow,
   onImportPyFlow,
+  onImportPythonScript,
   codeOpen,
   debugOpen,
   onToggleCode,
@@ -158,6 +161,18 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <LayoutTemplate className="h-4 w-4 text-slate-400" />
                   Templates
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFileMenuOpen(false);
+                    onImportPythonScript();
+                  }}
+                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <FileUp className="h-4 w-4 text-slate-400" />
+                  Import .py Script
                 </button>
                 <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
                 <button
@@ -329,6 +344,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="rounded px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
         >
           Reusable
+        </button>
+        <button
+          type="button"
+          onClick={onImportPythonScript}
+          className="rounded px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+        >
+          Import .py
         </button>
         <button
           type="button"

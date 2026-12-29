@@ -23,13 +23,11 @@ import {
   Plus,
   Redo2,
   RotateCcw,
-  Sparkles,
   Trash2,
   Undo2,
-  X,
 } from 'lucide-react';
 import { CATEGORY_META } from '../core/blockCatalog';
-import type { InferredVariable, InferredVarType, NextBlockPrediction } from '../core/codeValidator';
+import type { InferredVariable, InferredVarType } from '../core/codeValidator';
 import { countAllBlocks } from '../core/treeUtils';
 import type {
   BlockDef,
@@ -50,7 +48,6 @@ interface BlockCanvasProps {
   defMap: Record<string, BlockDef>;
   variables: string[];
   inferredVariables?: InferredVariable[];
-  nextPredictions?: NextBlockPrediction[];
   warningBlockIds?: Set<string>;
   fileCount: number;
   generatedLineCount: number;
@@ -92,7 +89,6 @@ interface BlockCanvasProps {
   onEndDrag: () => void;
   onOpenTemplates: () => void;
   onRun: () => void;
-  onAcceptPrediction?: (pred: NextBlockPrediction) => void;
 }
 
 const NODE_W = 248;
@@ -142,46 +138,146 @@ function summarizeBlock(block: BlockInstance, def: BlockDef | undefined): string
   return joined.length > 34 ? `${joined.slice(0, 32)}…` : joined;
 }
 
+interface NodeMetric {
+  w: number;
+  h: number;
+  inX: number;
+  inY: number;
+  inR: number;
+  outX: number;
+  outY: number;
+  outR: number;
+}
+
+function defaultMetricFor(w: number, h: number, portY: number): NodeMetric {
+  const clampedY = Math.min(portY, h / 2);
+  return {
+    w,
+    h,
+    inX: 0,
+    inY: clampedY,
+    inR: 6,
+    outX: w,
+    outY: clampedY,
+    outR: 6,
+  };
+}
+
+function buildRoundedPolyline(pts: Array<{ x: number; y: number }>, radius = 14): string {
+  if (pts.length === 0) return '';
+  if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const next = pts[i + 1];
+    const dx1 = curr.x - prev.x;
+    const dy1 = curr.y - prev.y;
+    const dx2 = next.x - curr.x;
+    const dy2 = next.y - curr.y;
+    const len1 = Math.hypot(dx1, dy1);
+    const len2 = Math.hypot(dx2, dy2);
+    if (len1 < 0.5 || len2 < 0.5) {
+      d += ` L ${curr.x} ${curr.y}`;
+      continue;
+    }
+    const r = Math.min(radius, len1 * 0.45, len2 * 0.45);
+    const sx = curr.x - (dx1 / len1) * r;
+    const sy = curr.y - (dy1 / len1) * r;
+    const ex = curr.x + (dx2 / len2) * r;
+    const ey = curr.y + (dy2 / len2) * r;
+    d += ` L ${sx} ${sy} Q ${curr.x} ${curr.y} ${ex} ${ey}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+function buildWirePath(w: WireSegment): string {
+  const dx = w.x2 - w.x1;
+
+  // Forward flow: smooth horizontal cubic bezier curve
+  if (dx >= 28) {
+    const handle = Math.min(128, Math.max(40, dx * 0.45));
+    return `M ${w.x1} ${w.y1} C ${w.x1 + handle} ${w.y1}, ${w.x2 - handle} ${w.y2}, ${w.x2} ${w.y2}`;
+  }
+
+  // Backward or wrapped-row flow: clean rounded orthogonal S-channel
+  const stub = 34;
+  const fromBottom = w.fromTop + w.fromH;
+  const toBottom = w.toTop + w.toH;
+  let midY: number;
+
+  if (w.toTop >= fromBottom + 20) {
+    // Target row is cleanly below source row -> travel in the gap between rows
+    midY = (fromBottom + w.toTop) / 2;
+  } else if (w.fromTop >= toBottom + 20) {
+    // Target row is cleanly above source row -> travel in the gap between rows
+    midY = (toBottom + w.fromTop) / 2;
+  } else {
+    // Nodes overlap vertically -> route cleanly above or below both cards, whichever is closer
+    const aboveY = Math.min(w.fromTop, w.toTop) - 28;
+    const belowY = Math.max(fromBottom, toBottom) + 28;
+    midY = Math.abs(w.y1 - aboveY) <= Math.abs(w.y1 - belowY) ? aboveY : belowY;
+  }
+
+  return buildRoundedPolyline(
+    [
+      { x: w.x1, y: w.y1 },
+      { x: w.x1 + stub, y: w.y1 },
+      { x: w.x1 + stub, y: midY },
+      { x: w.x2 - stub, y: midY },
+      { x: w.x2 - stub, y: w.y2 },
+      { x: w.x2, y: w.y2 },
+    ],
+    14
+  );
+}
+
 function computeAutoLayout(
   blocks: BlockInstance[],
   defMap: Record<string, BlockDef>,
-  cols = 4
+  cols = 3
 ): {
   start: { x: number; y: number };
   end: { x: number; y: number };
   positions: Record<string, { x: number; y: number }>;
 } {
-  const start = { x: 40, y: 120 };
+  const start = { x: 40, y: 60 };
   const positions: Record<string, { x: number; y: number }> = {};
 
-  let cursorX = 280;
+  const rowStartX = 280;
+  const colGap = 76;
+  const rowGap = 84;
+  let cursorX = rowStartX;
   let cursorY = 60;
-  let rowMaxH = 150;
+  let rowMaxH = 148;
   let colIdx = 0;
 
   for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i];
     const def = defMap[b.defId];
-    const isContainer = def?.kind === 'container' && !b.collapsed;
-    const estW = isContainer ? 340 : b.collapsed ? NODE_COLLAPSED_W : NODE_W;
-    const estH = isContainer ? 280 : b.collapsed ? 74 : 150;
+    const isPhase = b.defId === 'flow_phase';
+    const isContainer = !isPhase && def?.kind === 'container' && !b.collapsed;
+    const estW = isPhase ? 276 : b.collapsed ? NODE_COLLAPSED_W : isContainer ? 336 : NODE_W;
+    const estH = isPhase ? (b.collapsed ? 58 : 204) : b.collapsed ? 56 : isContainer ? 260 : 148;
 
     if (colIdx >= cols && i > 0) {
-      cursorX = 280;
-      cursorY += rowMaxH + 64;
+      cursorX = rowStartX;
+      cursorY += rowMaxH + rowGap;
       rowMaxH = estH;
       colIdx = 0;
     }
 
     positions[b.id] = { x: cursorX, y: cursorY };
-    cursorX += estW + 64;
+    cursorX += estW + colGap;
     rowMaxH = Math.max(rowMaxH, estH);
     colIdx += 1;
   }
 
   const end = {
-    x: blocks.length === 0 ? 340 : cursorX,
-    y: cursorY + 20,
+    x: blocks.length === 0 ? 616 : cursorX,
+    y: cursorY,
   };
 
   return { start, end, positions };
@@ -195,6 +291,10 @@ interface WireSegment {
   y1: number;
   x2: number;
   y2: number;
+  fromTop: number;
+  fromH: number;
+  toTop: number;
+  toH: number;
   active: boolean;
   isError: boolean;
 }
@@ -220,7 +320,6 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
   defMap,
   variables,
   inferredVariables = [],
-  nextPredictions = [],
   warningBlockIds,
   fileCount,
   generatedLineCount,
@@ -262,7 +361,6 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
   onEndDrag,
   onOpenTemplates,
   onRun,
-  onAcceptPrediction,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const nodeElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -272,7 +370,6 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [focusedParam, setFocusedParam] = useState<{ blockId: string; key: string } | null>(null);
-  const [showPredictions, setShowPredictions] = useState(true);
   const [subDropKey, setSubDropKey] = useState<string | null>(null);
   const [canvasDropActive, setCanvasDropActive] = useState(false);
 
@@ -288,17 +385,18 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
   }, [inferredVariables, variables]);
 
   // Local positions for Start/End nodes and live 60fps drag preview
-  const [startPos, setStartPos] = useState<{ x: number; y: number }>({ x: 40, y: 110 });
+  const [startPos, setStartPos] = useState<{ x: number; y: number }>({ x: 40, y: 60 });
   const [endPos, setEndPos] = useState<{ x: number; y: number } | null>(null);
   const [dragPreview, setDragPreview] = useState<{ key: string; x: number; y: number } | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
 
   const nodeDragRef = useRef<NodeDragState | null>(null);
   const panDragRef = useRef<PanDragState | null>(null);
   const dragPreviewRef = useRef<{ key: string; x: number; y: number } | null>(null);
-  const [nodeSizes, setNodeSizes] = useState<Record<string, { w: number; h: number }>>({});
+  const [nodeMetrics, setNodeMetrics] = useState<Record<string, NodeMetric>>({});
 
   useEffect(() => {
-    setStartPos({ x: 40, y: 110 });
+    setStartPos({ x: 40, y: 60 });
     setEndPos(null);
     setPan({ x: 0, y: 0 });
     setOpenMenuId(null);
@@ -316,7 +414,7 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
         return { x: dragPreview.x, y: dragPreview.y };
       }
       if (block.position) return block.position;
-      return autoLayout.positions[block.id] ?? { x: 280, y: 80 };
+      return autoLayout.positions[block.id] ?? { x: 280, y: 60 };
     },
     [dragPreview, autoLayout.positions]
   );
@@ -332,18 +430,73 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
     return autoLayout.end;
   }, [dragPreview, endPos, autoLayout.end]);
 
-  // Measure rendered node dimensions for razor-accurate bezier wire endpoints
+  // Measure rendered node dimensions AND exact port dot centers in unzoomed canvas space
   const measureAllNodes = useCallback(() => {
-    const next: Record<string, { w: number; h: number }> = {};
+    const next: Record<string, NodeMetric> = {};
     nodeElsRef.current.forEach((el, key) => {
-      next[key] = { w: el.offsetWidth, h: el.offsetHeight };
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const borderLeft = el.clientLeft;
+      const borderTop = el.clientTop;
+      const inDot = el.querySelector<HTMLElement>('[data-port-in="true"]');
+      const outDot = el.querySelector<HTMLElement>('[data-port-out="true"]');
+
+      // offsetTop with -translate-y-1/2 resolves to top minus half height; read style transform safely via dot height
+      const measureDot = (dot: HTMLElement | null, fallbackX: number, fallbackY: number) => {
+        if (!dot) return { x: fallbackX, y: fallbackY, r: 6 };
+        const dw = dot.offsetWidth;
+        const dh = dot.offsetHeight;
+        const r = dw / 2;
+        const hasCenterY = dot.classList.contains('-translate-y-1/2');
+        const cx = borderLeft + dot.offsetLeft + r;
+        const cy = borderTop + dot.offsetTop + (hasCenterY ? 0 : dh / 2);
+        return { x: cx, y: cy, r };
+      };
+
+      const inP = measureDot(inDot, 0, Math.min(28, h / 2));
+      const outP = measureDot(outDot, w, Math.min(28, h / 2));
+      next[key] = {
+        w,
+        h,
+        inX: inP.x,
+        inY: inP.y,
+        inR: inP.r,
+        outX: outP.x,
+        outY: outP.y,
+        outR: outP.r,
+      };
     });
-    setNodeSizes(next);
+
+    setNodeMetrics((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (prevKeys.length !== nextKeys.length) return next;
+      for (const k of nextKeys) {
+        const a = prev[k];
+        const b = next[k];
+        if (
+          !a ||
+          a.w !== b.w ||
+          a.h !== b.h ||
+          Math.abs(a.inX - b.inX) > 0.25 ||
+          Math.abs(a.inY - b.inY) > 0.25 ||
+          Math.abs(a.outX - b.outX) > 0.25 ||
+          Math.abs(a.outY - b.outY) > 0.25
+        ) {
+          return next;
+        }
+      }
+      return prev;
+    });
   }, []);
 
   useLayoutEffect(() => {
     measureAllNodes();
-  }, [blocks, measureAllNodes, openMenuId, debugError]);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureAllNodes());
+    nodeElsRef.current.forEach((el) => ro.observe(el));
+    return () => ro.disconnect();
+  }, [blocks, activeScopeId, measureAllNodes, openMenuId, debugError]);
 
   useEffect(() => {
     const onWinResize = () => measureAllNodes();
@@ -394,6 +547,7 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
       }
       if (panDragRef.current) {
         panDragRef.current = null;
+        setIsPanning(false);
       }
     };
 
@@ -431,11 +585,14 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
       origPanX: pan.x,
       origPanY: pan.y,
     };
+    setIsPanning(true);
   };
 
-  // Compute dynamic SVG bezier connector wires across the pipeline sequence
-  const wires: WireSegment[] = useMemo(() => {
+  // Compute dynamic SVG connector wires anchored to measured port rims
+  const { wires, activeInKeys, errorInKeys } = useMemo(() => {
     const out: WireSegment[] = [];
+    const activeIn = new Set<string>();
+    const errorIn = new Set<string>();
     const chainKeys = [START_KEY, ...blocks.map((b) => b.id), END_KEY];
 
     const getPosByKey = (key: string) => {
@@ -445,26 +602,33 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
       return b ? getNodePos(b) : { x: 0, y: 0 };
     };
 
-    const getSizeByKey = (key: string) => {
-      if (nodeSizes[key]) return nodeSizes[key];
-      if (key === START_KEY) return { w: 164, h: 86 };
-      if (key === END_KEY) return { w: 164, h: 92 };
+    const getMetricByKey = (key: string): NodeMetric => {
+      if (nodeMetrics[key]) return nodeMetrics[key];
+      if (key === START_KEY) return defaultMetricFor(164, 90, 27);
+      if (key === END_KEY) return defaultMetricFor(164, 94, 27);
       const b = blocks.find((item) => item.id === key);
-      return { w: b?.collapsed ? NODE_COLLAPSED_W : NODE_W, h: b?.collapsed ? 68 : 132 };
+      if (b?.defId === 'flow_phase') {
+        return defaultMetricFor(276, b.collapsed ? 58 : 200, b.collapsed ? 29 : 27);
+      }
+      const w = b?.collapsed ? NODE_COLLAPSED_W : NODE_W;
+      const h = b?.collapsed ? 54 : 132;
+      return defaultMetricFor(w, h, b?.collapsed ? h / 2 : 27);
     };
 
     for (let i = 0; i < chainKeys.length - 1; i += 1) {
       const fromKey = chainKeys[i];
       const toKey = chainKeys[i + 1];
       const p1 = getPosByKey(fromKey);
-      const s1 = getSizeByKey(fromKey);
+      const m1 = getMetricByKey(fromKey);
       const p2 = getPosByKey(toKey);
-      const s2 = getSizeByKey(toKey);
+      const m2 = getMetricByKey(toKey);
 
-      const x1 = p1.x + s1.w;
-      const y1 = p1.y + Math.min(34, s1.h / 2);
-      const x2 = p2.x;
-      const y2 = p2.y + Math.min(34, s2.h / 2);
+      // Start at the outer rim of the output port dot; end at the outer rim of the input port dot
+      // so arrowheads kiss the port dot without getting clipped behind the node card.
+      const x1 = p1.x + m1.outX + m1.outR;
+      const y1 = p1.y + m1.outY;
+      const x2 = p2.x + m2.inX - m2.inR;
+      const y2 = p2.y + m2.inY;
 
       const active =
         selectedBlockId === fromKey ||
@@ -474,14 +638,31 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
         activeDebugBlockId === toKey;
       const isError = debugError?.blockId === toKey;
 
-      out.push({ id: `${fromKey}->${toKey}`, fromKey, toKey, x1, y1, x2, y2, active, isError });
+      if (active) activeIn.add(toKey);
+      if (isError) errorIn.add(toKey);
+
+      out.push({
+        id: `${fromKey}->${toKey}`,
+        fromKey,
+        toKey,
+        x1,
+        y1,
+        x2,
+        y2,
+        fromTop: p1.y,
+        fromH: m1.h,
+        toTop: p2.y,
+        toH: m2.h,
+        active,
+        isError,
+      });
     }
-    return out;
+    return { wires: out, activeInKeys: activeIn, errorInKeys: errorIn };
   }, [
     blocks,
     resolvedStartPos,
     resolvedEndPos,
-    nodeSizes,
+    nodeMetrics,
     getNodePos,
     selectedBlockId,
     hoveredBlockId,
@@ -930,7 +1111,7 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
         onDragLeave={() => setCanvasDropActive(false)}
         onDrop={handleCanvasDrop}
         className={`relative h-full w-full flex-1 overflow-hidden ${
-          panDragRef.current ? 'cursor-grabbing' : 'cursor-grab'
+          isPanning ? 'cursor-grabbing' : 'cursor-grab'
         } ${canvasDropActive ? 'ring-2 ring-inset ring-[#2563EB]/40' : ''}`}
       >
         <div
@@ -940,51 +1121,50 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
           }}
           className="absolute inset-0 h-[2400px] w-[4200px]"
         >
-          {/* Live SVG Bezier Connector Layer */}
+          {/* Live SVG Bezier & S-Channel Connector Layer */}
           <svg
-            className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+            className="pointer-events-none absolute inset-0 z-0 h-full w-full overflow-visible"
             aria-hidden="true"
           >
             <defs>
               <marker
                 id="pf-arrow-muted"
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="9"
                 refY="5"
-                markerWidth="6"
-                markerHeight="6"
+                markerWidth="6.5"
+                markerHeight="6.5"
                 orient="auto"
               >
-                <path d="M 1 1 L 9 5 L 1 9 z" fill="#94A3B8" />
+                <path d="M 0.5 1.5 L 9.5 5 L 0.5 8.5 z" fill="#64748B" />
               </marker>
               <marker
                 id="pf-arrow-active"
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="9"
                 refY="5"
                 markerWidth="6"
                 markerHeight="6"
                 orient="auto"
               >
-                <path d="M 1 1 L 9 5 L 1 9 z" fill="#2563EB" />
+                <path d="M 0.5 1.5 L 9.5 5 L 0.5 8.5 z" fill="#2563EB" />
               </marker>
               <marker
                 id="pf-arrow-error"
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="9"
                 refY="5"
                 markerWidth="6"
                 markerHeight="6"
                 orient="auto"
               >
-                <path d="M 1 1 L 9 5 L 1 9 z" fill="#DC2626" />
+                <path d="M 0.5 1.5 L 9.5 5 L 0.5 8.5 z" fill="#DC2626" />
               </marker>
             </defs>
 
             {wires.map((w) => {
-              const dx = Math.max(48, Math.abs(w.x2 - w.x1) * 0.45);
-              const d = `M ${w.x1} ${w.y1} C ${w.x1 + dx} ${w.y1}, ${w.x2 - dx} ${w.y2}, ${w.x2} ${w.y2}`;
-              const stroke = w.isError ? '#DC2626' : w.active ? '#2563EB' : '#94A3B8';
+              const d = buildWirePath(w);
+              const stroke = w.isError ? '#DC2626' : w.active ? '#2563EB' : '#64748B';
               const marker = w.isError
                 ? 'url(#pf-arrow-error)'
                 : w.active
@@ -996,8 +1176,10 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
                   d={d}
                   fill="none"
                   stroke={stroke}
-                  strokeWidth={w.active || w.isError ? 2.2 : 1.7}
-                  strokeOpacity={w.active || w.isError ? 0.95 : 0.65}
+                  strokeWidth={w.active || w.isError ? 2.25 : 1.75}
+                  strokeOpacity={w.active || w.isError ? 0.96 : 0.72}
+                  strokeLinecap="butt"
+                  strokeLinejoin="round"
                   markerEnd={marker}
                 />
               );
@@ -1013,9 +1195,12 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
             style={{ left: resolvedStartPos.x, top: resolvedStartPos.y }}
             onPointerDown={(e) => startNodeDrag(e, START_KEY, resolvedStartPos.x, resolvedStartPos.y)}
             onClick={(e) => e.stopPropagation()}
-            className="absolute w-[164px] cursor-grab select-none rounded-xl border border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.06)] active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900"
+            className="absolute z-10 w-[164px] cursor-grab select-none rounded-xl border border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.06)] active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900"
           >
-            <span className="pointer-events-none absolute -right-1.5 top-7 h-3 w-3 rounded-full border-2 border-white bg-emerald-600 dark:border-slate-900" />
+            <span
+              data-port-out="true"
+              className="pointer-events-none absolute -right-1.5 top-[27px] h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white bg-emerald-600 dark:border-slate-900"
+            />
             <div className="flex items-center gap-2 rounded-t-[11px] border-b border-slate-100 px-3 py-2.5 dark:border-slate-800">
               <Play className="h-3.5 w-3.5 fill-emerald-600 text-emerald-600 dark:fill-emerald-400 dark:text-emerald-400" />
               <div className="min-w-0">
@@ -1117,9 +1302,23 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
                   } ${block.disabled ? 'opacity-55' : ''}`}
                 >
                   {/* Ports */}
-                  <span className="pointer-events-none absolute -left-1.5 top-8 h-3 w-3 rounded-full border-2 border-white bg-slate-300 dark:border-slate-900 dark:bg-slate-600" />
                   <span
-                    className="pointer-events-none absolute -right-1.5 top-8 h-3 w-3 rounded-full border-2 border-white dark:border-slate-900"
+                    data-port-in="true"
+                    className={`pointer-events-none absolute -left-1.5 h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white dark:border-slate-900 ${
+                      isCollapsed ? 'top-1/2' : 'top-[27px]'
+                    } ${
+                      errorInKeys.has(block.id)
+                        ? 'bg-rose-600'
+                        : activeInKeys.has(block.id)
+                          ? 'bg-[#2563EB]'
+                          : 'bg-slate-400 dark:bg-slate-500'
+                    }`}
+                  />
+                  <span
+                    data-port-out="true"
+                    className={`pointer-events-none absolute -right-1.5 h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white dark:border-slate-900 ${
+                      isCollapsed ? 'top-1/2' : 'top-[27px]'
+                    }`}
                     style={{ backgroundColor: hasNestedError || isErrorBlock ? '#DC2626' : accentColor }}
                   />
 
@@ -1298,10 +1497,24 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
                 } ${block.disabled ? 'opacity-55' : ''}`}
               >
                 {/* Left Input Port */}
-                <span className="pointer-events-none absolute -left-1.5 top-7 h-3 w-3 rounded-full border-2 border-white bg-slate-300 dark:border-slate-900 dark:bg-slate-600" />
+                <span
+                  data-port-in="true"
+                  className={`pointer-events-none absolute -left-1.5 h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white dark:border-slate-900 ${
+                    isCollapsed ? 'top-1/2' : 'top-[27px]'
+                  } ${
+                    errorInKeys.has(block.id)
+                      ? 'bg-rose-600'
+                      : activeInKeys.has(block.id)
+                        ? 'bg-[#2563EB]'
+                        : 'bg-slate-400 dark:bg-slate-500'
+                  }`}
+                />
                 {/* Right Output Port */}
                 <span
-                  className="pointer-events-none absolute -right-1.5 top-7 h-3 w-3 rounded-full border-2 border-white dark:border-slate-900"
+                  data-port-out="true"
+                  className={`pointer-events-none absolute -right-1.5 h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white dark:border-slate-900 ${
+                    isCollapsed ? 'top-1/2' : 'top-[27px]'
+                  }`}
                   style={{ backgroundColor: isErrorBlock || hasNestedError ? '#DC2626' : accentColor }}
                 />
 
@@ -1494,12 +1707,12 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
             );
           })}
 
-          {/* Empty state guidance card right between Start and End */}
+          {/* Empty state guidance card centered cleanly beneath the Start → Output wire */}
           {blocks.length === 0 && (
             <div
-              style={{ left: 260, top: 88 }}
+              style={{ left: 260, top: 132 }}
               onClick={(e) => e.stopPropagation()}
-              className="absolute w-[290px] rounded-2xl border border-dashed border-slate-300 bg-white/95 p-5 text-center dark:border-slate-700 dark:bg-slate-900/90"
+              className="absolute z-10 w-[300px] rounded-2xl border border-dashed border-slate-300 bg-white/95 p-5 text-center dark:border-slate-700 dark:bg-slate-900/90"
             >
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Drag a node anywhere here
@@ -1526,9 +1739,18 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
             style={{ left: resolvedEndPos.x, top: resolvedEndPos.y }}
             onPointerDown={(e) => startNodeDrag(e, END_KEY, resolvedEndPos.x, resolvedEndPos.y)}
             onClick={(e) => e.stopPropagation()}
-            className="absolute w-[164px] cursor-grab select-none rounded-xl border border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.06)] active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900"
+            className="absolute z-10 w-[164px] cursor-grab select-none rounded-xl border border-slate-200 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.06)] active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900"
           >
-            <span className="pointer-events-none absolute -left-1.5 top-7 h-3 w-3 rounded-full border-2 border-white bg-slate-400 dark:border-slate-900" />
+            <span
+              data-port-in="true"
+              className={`pointer-events-none absolute -left-1.5 top-[27px] h-3 w-3 -translate-y-1/2 rounded-full border-2 border-white dark:border-slate-900 ${
+                errorInKeys.has(END_KEY)
+                  ? 'bg-rose-600'
+                  : activeInKeys.has(END_KEY)
+                    ? 'bg-[#2563EB]'
+                    : 'bg-slate-400 dark:bg-slate-500'
+              }`}
+            />
             <div className="flex items-center gap-2 rounded-t-[11px] border-b border-slate-100 px-3 py-2.5 dark:border-slate-800">
               <Flag className="h-3.5 w-3.5 text-slate-600 dark:text-slate-300" />
               <div>
@@ -1553,40 +1775,6 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
           </div>
         </div>
       </div>
-
-      {/* Compact Floating Next-Step Prediction Bar */}
-      {showPredictions && onAcceptPrediction && nextPredictions.length > 0 && (
-        <div
-          className="pointer-events-auto absolute bottom-[60px] left-4 flex max-w-[calc(100%-2rem)] items-center gap-1.5 overflow-x-auto rounded-xl border border-slate-200 bg-white/95 px-2.5 py-1.5 shadow-sm backdrop-blur dark:border-slate-800 dark:bg-slate-900/95"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            <Sparkles className="h-3 w-3 text-[#2563EB] dark:text-blue-400" />
-            Next
-          </span>
-          {nextPredictions.slice(0, 3).map((pred) => (
-            <button
-              key={pred.id}
-              type="button"
-              title={pred.reason}
-              onClick={() => onAcceptPrediction(pred)}
-              className="flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800 transition-colors hover:border-[#2563EB]/50 hover:bg-blue-50 hover:text-[#2563EB] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/40 dark:hover:text-blue-300 whitespace-nowrap"
-            >
-              <Plus className="h-3 w-3 opacity-70" />
-              {pred.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => setShowPredictions(false)}
-            title="Hide next step suggestions"
-            aria-label="Hide next step suggestions"
-            className="ml-0.5 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-          >
-            <X className="h-3 w-3" />
-          </button>
-        </div>
-      )}
 
       {/* Floating Canvas Toolbar (Clean, calm, zero-slop controls) */}
       <div
@@ -1707,17 +1895,6 @@ export const BlockCanvas: React.FC<BlockCanvasProps> = ({
           <Plus className="h-3.5 w-3.5" />
           Phase
         </button>
-        {!showPredictions && onAcceptPrediction && (
-          <button
-            type="button"
-            onClick={() => setShowPredictions(true)}
-            title="Show next step suggestions"
-            aria-label="Show next step suggestions"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-[#2563EB] dark:text-slate-400 dark:hover:bg-slate-800"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-          </button>
-        )}
       </div>
 
       {/* Subtle hint while dragging from palette */}

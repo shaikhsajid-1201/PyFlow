@@ -1,9 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Box,
   Download,
   FileCode2,
+  FileUp,
   FolderOpen,
   Layers,
   Pencil,
@@ -30,6 +31,7 @@ interface ReusableTemplatesModalProps {
   onCreateBlank: (kind: 'phase' | 'function') => void;
   onUpdateTemplate: (id: string, patch: Partial<Pick<ReusableTemplate, 'name' | 'description' | 'tags'>>) => void;
   onDeleteTemplate: (id: string) => void;
+  onImportPythonScript?: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'err') => void;
 }
 
@@ -43,6 +45,7 @@ export const ReusableTemplatesModal: React.FC<ReusableTemplatesModalProps> = ({
   onCreateBlank,
   onUpdateTemplate,
   onDeleteTemplate,
+  onImportPythonScript,
   onNotify,
 }) => {
   const [query, setQuery] = useState('');
@@ -65,6 +68,15 @@ export const ReusableTemplatesModal: React.FC<ReusableTemplatesModalProps> = ({
       );
     });
   }, [templates, query, kindFilter]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -175,6 +187,19 @@ export const ReusableTemplatesModal: React.FC<ReusableTemplatesModalProps> = ({
               className="hidden"
               onChange={handleImportFile}
             />
+            {onImportPythonScript && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onImportPythonScript();
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+                Upload .py
+              </button>
+            )}
             <button
               type="button"
               onClick={() => fileRef.current?.click()}

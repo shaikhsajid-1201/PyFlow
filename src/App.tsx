@@ -10,6 +10,10 @@ import { BlockPalette } from './components/BlockPalette';
 import { CodePreview } from './components/CodePreview';
 import { DebuggerPanel, type DebugPanelTab } from './components/DebuggerPanel';
 import { ExportModal } from './components/ExportModal';
+import {
+  ImportPythonScriptModal,
+  type ImportPythonPayload,
+} from './components/ImportPythonScriptModal';
 import { LibraryImporterModal } from './components/LibraryImporterModal';
 import { NewProjectModal } from './components/NewProjectModal';
 import { ReusableTemplatesModal } from './components/ReusableTemplatesModal';
@@ -19,11 +23,9 @@ import { TopBar } from './components/TopBar';
 import { buildAllBlockDefs, generatePythonCode } from './core/codeGenerator';
 import {
   collectInferredVariables,
-  predictNextBlocks,
   smartPopulateParams,
   validatePipeline,
   type CodeIssueQuickFix,
-  type NextBlockPrediction,
 } from './core/codeValidator';
 import {
   downloadTextFile,
@@ -39,6 +41,7 @@ import {
   loadSavedTemplates,
   persistSavedTemplates,
 } from './core/reusableTemplates';
+import { createReusableTemplateFromScript } from './core/pythonToBlocks';
 import { createPhasedEtlTemplate } from './core/templates';
 import {
   cloneBlockSubtree,
@@ -216,6 +219,7 @@ export default function App() {
   const [showLibraries, setShowLibraries] = useState(false);
   const [showReusableTemplates, setShowReusableTemplates] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [importPyMode, setImportPyMode] = useState<'project' | 'template' | null>(null);
 
   // Mobile segmented tabs
   const [mobileView, setMobileView] = useState<'palette' | 'canvas' | 'code' | 'debug'>('canvas');
@@ -223,7 +227,7 @@ export default function App() {
   // Desktop collapsible panels & split sizes
   const [codeOpen, setCodeOpen] = useState(true);
   const [debugOpen, setDebugOpen] = useState(true);
-  const [rightPaneWidth, setRightPaneWidth] = useState(420);
+  const [rightPaneWidth, setRightPaneWidth] = useState(440);
   const [debugHeightPct, setDebugHeightPct] = useState(42);
   const rightColRef = useRef<HTMLDivElement | null>(null);
 
@@ -392,6 +396,7 @@ export default function App() {
         !showLibraries &&
         !showReusableTemplates &&
         !showExport &&
+        !importPyMode &&
         !saveTemplateBlockId
       ) {
         e.preventDefault();
@@ -411,6 +416,7 @@ export default function App() {
     showLibraries,
     showReusableTemplates,
     showExport,
+    importPyMode,
     saveTemplateBlockId,
   ]);
 
@@ -563,16 +569,6 @@ export default function App() {
       setMobileView('canvas');
     },
     [commitBlocks, activeScopeId, inferredVariables]
-  );
-
-  const handleAcceptPrediction = useCallback(
-    (pred: NextBlockPrediction) => {
-      const def = defMap[pred.defId];
-      if (!def) return;
-      handleQuickAdd(def, pred.params);
-      showToast(`Added ${pred.label}`);
-    },
-    [defMap, handleQuickAdd, showToast]
   );
 
   const handleJumpToBlock = useCallback((blockId: string | null) => {
@@ -979,6 +975,107 @@ export default function App() {
     [showToast]
   );
 
+  const handleImportPythonScript = useCallback(
+    (payload: ImportPythonPayload) => {
+      const { result, title, description, tags, saveAsTemplate, downloadTemplateFile: dlTpl, mode } = payload;
+
+      // Optionally persist as a reusable .pyflowtpl template (always when mode === 'template')
+      if (saveAsTemplate || mode === 'template') {
+        const tpl = createReusableTemplateFromScript(result.blocks, {
+          name: title,
+          description,
+          tags,
+        });
+        setSavedTemplates((prev) => [tpl, ...prev]);
+        if (dlTpl) {
+          downloadTemplateFile(tpl);
+        }
+        if (mode === 'template') {
+          showToast(
+            dlTpl
+              ? `Saved "${tpl.name}" & downloaded .pyflowtpl`
+              : `Saved "${tpl.name}" to Reusable Templates`
+          );
+          return;
+        }
+      }
+
+      if (mode === 'project') {
+        const now = new Date().toISOString();
+        const nextProject: PyFlowProject = {
+          format: 'pyflow',
+          version: 1,
+          meta: {
+            title,
+            description,
+            author: projectRef.current.meta.author || 'PyFlow User',
+            pythonVersion: '3.11+',
+            createdAt: now,
+            updatedAt: now,
+          },
+          variables: [],
+          libraries: projectRef.current.libraries,
+          files: projectRef.current.files,
+          blocks: result.blocks,
+          stdinText: '',
+        };
+        setProject(nextProject);
+        setUndoStack([]);
+        setRedoStack([]);
+        setActiveScopeId(null);
+        setSelectedBlockId(null);
+        setDebugError(null);
+        setTraceFrames([]);
+        setTraceIndex(-1);
+        setFinalLocals({});
+        setLogs([]);
+        setRuntimeStatus('idle');
+        setRuntimeMessage('Ready');
+        setMobileView('canvas');
+        showToast(
+          saveAsTemplate
+            ? `Opened "${title}" (${result.stats.totalBlocks} blocks) & saved template`
+            : `Opened "${title}" (${result.stats.totalBlocks} blocks)`
+        );
+      } else {
+        // Insert into current canvas scope (wrapped as a Phase if multiple blocks)
+        const insertBlocks: BlockInstance[] =
+          result.blocks.length === 1
+            ? result.blocks
+            : [
+                {
+                  id: createId('blk'),
+                  defId: 'flow_phase',
+                  params: {
+                    title,
+                    description,
+                    color: '#4F46E5',
+                  },
+                  body: result.blocks,
+                },
+              ];
+        if (activeScopeId && findBlockById(projectRef.current.blocks, activeScopeId)) {
+          commitBlocks((prev) =>
+            updateBlockById(prev, activeScopeId, (container) => ({
+              ...container,
+              body: [...(container.body ?? []), ...insertBlocks],
+            }))
+          );
+        } else {
+          commitBlocks((prev) => [...prev, ...insertBlocks]);
+        }
+        setSelectedBlockId(insertBlocks[0]?.id ?? null);
+        setMobileView('canvas');
+        showToast(
+          saveAsTemplate
+            ? `Inserted "${title}" & saved reusable template`
+            : `Inserted "${title}" into canvas`
+        );
+      }
+    },
+    [activeScopeId, commitBlocks, showToast]
+  );
+
   const handleSelectTemplate = useCallback(
     (nextProject: PyFlowProject) => {
       setProject(nextProject);
@@ -1005,7 +1102,7 @@ export default function App() {
     const startWidth = rightPaneWidth;
     const onMove = (ev: MouseEvent) => {
       const delta = startX - ev.clientX;
-      setRightPaneWidth(Math.min(680, Math.max(300, startWidth + delta)));
+      setRightPaneWidth(Math.min(680, Math.max(340, startWidth + delta)));
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -1076,14 +1173,6 @@ export default function App() {
     return set;
   }, [project.blocks, debugError?.blockId]);
 
-  const nextPredictions = useMemo(() => {
-    const selectedInScope = selectedBlockId
-      ? visibleBlocks.find((b) => b.id === selectedBlockId) ?? null
-      : null;
-    const anchor = selectedInScope ?? (visibleBlocks.length > 0 ? visibleBlocks[visibleBlocks.length - 1] : null);
-    return predictNextBlocks(anchor, inferredVariables, defMap);
-  }, [selectedBlockId, visibleBlocks, inferredVariables, defMap]);
-
   const saveTemplateTargetBlock = saveTemplateBlockId
     ? findBlockById(project.blocks, saveTemplateBlockId)
     : null;
@@ -1114,6 +1203,7 @@ export default function App() {
         onOpenExport={() => setShowExport(true)}
         onSavePyFlow={handleSavePyFlow}
         onImportPyFlow={() => openFileInputRef.current?.click()}
+        onImportPythonScript={() => setImportPyMode('project')}
         codeOpen={codeOpen}
         debugOpen={debugOpen}
         onToggleCode={() => setCodeOpen((v) => !v)}
@@ -1185,7 +1275,6 @@ export default function App() {
             defMap={defMap}
             variables={variables}
             inferredVariables={inferredVariables}
-            nextPredictions={nextPredictions}
             warningBlockIds={warningBlockIds}
             fileCount={project.files.length}
             generatedLineCount={generated.lines.length}
@@ -1233,7 +1322,6 @@ export default function App() {
             onEndDrag={() => setIsDraggingAny(false)}
             onOpenTemplates={() => setShowTemplates(true)}
             onRun={handleRun}
-            onAcceptPrediction={handleAcceptPrediction}
           />
         </div>
 
@@ -1397,7 +1485,16 @@ export default function App() {
         onCreateBlank={handleCreateBlankTemplate}
         onUpdateTemplate={handleUpdateTemplate}
         onDeleteTemplate={handleDeleteTemplate}
+        onImportPythonScript={() => setImportPyMode('template')}
         onNotify={showToast}
+      />
+      <ImportPythonScriptModal
+        isOpen={importPyMode !== null}
+        defaultMode={importPyMode ?? 'project'}
+        onClose={() => setImportPyMode(null)}
+        defMap={defMap}
+        activeScopeLabel={activeScopeLabel}
+        onImport={handleImportPythonScript}
       />
       <SaveTemplateModal
         block={saveTemplateTargetBlock}
